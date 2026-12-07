@@ -82,6 +82,9 @@ jobs:
                 IFS=',' read -r -a linker_args <<< "$rest"
                 args+=("${linker_args[@]}")
                 ;;
+              # rustc lists all self-contained crt objects explicitly, so these
+              # GCC-driver controls are unnecessary when invoking ld.lld directly.
+              -nostartfiles|-nodefaultlibs) ;;
               *) args+=("$arg") ;;
             esac
           done
