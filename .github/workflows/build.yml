@@ -61,12 +61,31 @@ jobs:
           echo "rust-lld: $RUST_LLD"
 
           mkdir -p "$HOME/.local/bin"
-          ln -sf "$RUST_LLD" "$HOME/.local/bin/rust-lld"
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-
           chmod +x "$RUST_LLD" 2>/dev/null || true
-          "$RUST_LLD" --version || true
 
+          # rustc's stable aarch64-musl target uses GCC-style -Wl, arguments.
+          # Adapt those to direct rust-lld arguments without unstable linker-flavor flags.
+          cat > "$HOME/.local/bin/aarch64-musl-linker" <<'WRAPPER'
+          #!/usr/bin/env bash
+          set -e
+          args=()
+          for arg in "$@"; do
+            case "$arg" in
+              -Wl,*)
+                rest=${arg#-Wl,}
+                IFS=',' read -r -a linker_args <<< "$rest"
+                args+=("${linker_args[@]}")
+                ;;
+              *) args+=("$arg") ;;
+            esac
+          done
+          exec "${RUST_LLD:?RUST_LLD is required}" "${args[@]}"
+          WRAPPER
+          chmod +x "$HOME/.local/bin/aarch64-musl-linker"
+          echo "RUST_LLD=$RUST_LLD" >> "$GITHUB_ENV"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          "$RUST_LLD" --version
           echo "=== self-contained crt present? ==="
           ls -la "$SYSROOT/lib/rustlib/aarch64-unknown-linux-musl/lib/self-contained/" | head -20
 
@@ -85,13 +104,13 @@ jobs:
           echo "OK: region_code found"
 
       # -----------------------------------------------------------------
-      # 用 rust-lld 链接
-      #   linker-flavor=gnu-lld 告诉 rustc 按 lld(gnu) 风格传参
+      # 用 Rust 自带 rust-lld；wrapper 将稳定版 rustc 的 -Wl, 参数转发给 lld
       # -----------------------------------------------------------------
       - name: Build with rust-lld
         working-directory: airoha-pon-daemons/src
         env:
-          RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=gnu-lld -C link-self-contained=yes -C target-feature=+crt-static"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-musl-linker
+          RUSTFLAGS: "-C link-self-contained=yes -C target-feature=+crt-static"
         run: |
           set -e
           cargo build --release --target aarch64-unknown-linux-musl --bin airoha-pond
