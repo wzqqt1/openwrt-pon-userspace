@@ -63,8 +63,14 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           chmod +x "$RUST_LLD" 2>/dev/null || true
 
-          # rustc's stable aarch64-musl target uses GCC-style -Wl, arguments.
-          # Adapt those to direct rust-lld arguments without unstable linker-flavor flags.
+          # rust-lld is a generic driver. Its argv[0] must be ld.lld so it
+          # selects the ELF linker flavor rather than printing the generic-driver hint.
+          ln -sf "$RUST_LLD" "$HOME/.local/bin/ld.lld"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "RUST_LLD=$HOME/.local/bin/ld.lld" >> "$GITHUB_ENV"
+
+          # rustc's stable aarch64-musl target passes GCC-style -Wl, arguments.
+          # Adapt them to direct ld.lld arguments, without unstable linker-flavor flags.
           cat > "$HOME/.local/bin/aarch64-musl-linker" <<'WRAPPER'
           #!/usr/bin/env bash
           set -e
@@ -82,10 +88,8 @@ jobs:
           exec "${RUST_LLD:?RUST_LLD is required}" "${args[@]}"
           WRAPPER
           chmod +x "$HOME/.local/bin/aarch64-musl-linker"
-          echo "RUST_LLD=$RUST_LLD" >> "$GITHUB_ENV"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-          "$RUST_LLD" --version
+          "$HOME/.local/bin/ld.lld" --version
           echo "=== self-contained crt present? ==="
           ls -la "$SYSROOT/lib/rustlib/aarch64-unknown-linux-musl/lib/self-contained/" | head -20
 
