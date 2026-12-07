@@ -468,7 +468,29 @@ impl CtcSession {
         }
 
         match leaf {
-            LEAF_ONU_SN if object.is_none() => Ok(config.onu_serial(source_mac).to_vec()),
+            LEAF_ONU_SN if object.is_none() => {
+                // CTC EPON c7/0001 returns a 54-byte ONU identity block.
+                // Field layout (verified against a stock Huawei HS8145C OAM capture):
+                //   SN             8B
+                //   MAC            6B
+                //   reserved       2B
+                //   hw version     6B
+                //   reserved       3B
+                //   sw version    13B
+                //   reserved       2B
+                //   region code   14B
+                // Total = 54 bytes.
+                let mut value = Vec::with_capacity(54);
+                value.extend_from_slice(&config.onu_serial(source_mac));
+                value.extend_from_slice(&source_mac);
+                value.extend_from_slice(&[0, 0]);
+                value.extend_from_slice(&fixed_width(&config.hardware_version, 6));
+                value.extend_from_slice(&[0, 0, 0]);
+                value.extend_from_slice(&fixed_width(&config.software_version, 13));
+                value.extend_from_slice(&[0, 0]);
+                value.extend_from_slice(&fixed_width(&config.region_code, 14));
+                Ok(value)
+            }
             LEAF_FIRMWARE_VERSION if object.is_none() => {
                 Ok(config.firmware_version.iter().copied().take(127).collect())
             }
