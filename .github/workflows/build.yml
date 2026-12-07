@@ -1,11 +1,11 @@
 name: Build airoha-pond (aarch64 musl)
 
 # =====================================================================
-#  在 GitHub 云端交叉编译 airoha-pond
-#  目标: HG5382A (AN7581, aarch64_cortex-a53, musl)
+#  交叉编译 airoha-pond -> HG5382A (AN7581, aarch64, musl)
 #
-#  工具链策略: 用 Zig 作为交叉 C 编译器（自带 musl sysroot，
-#              不依赖 musl.cc，避免网络问题）
+#  工具链: Zig cc (自带 musl sysroot, 无需 musl.cc)
+#  已知问题: rustc 给 aarch64 目标会自动加 -Wl,--fix-cortex-a53-843419,
+#            而 zig 的 lld 不认这个参数 -> 用 wrapper 过滤掉
 # =====================================================================
 
 on:
@@ -38,94 +38,72 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       # -----------------------------------------------------------------
-      # Zig 交叉工具链
-      # -----------------------------------------------------------------
       - name: Install Zig
         run: |
           set -e
-          echo "=== downloading zig from ziglang.org ==="
           cd /tmp
-
           ZIG_VER="0.13.0"
-          URL="https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
-
-          if ! curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 \
-                 --max-time 180 -o zig.tar.xz "$URL"; then
-            echo "ziglang.org failed, trying GitHub mirror"
-            URL="https://github.com/ziglang/zig/releases/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
-            curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 \
-                 --max-time 180 -o zig.tar.xz "$URL"
-          fi
-
+          for URL in \
+            "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" \
+            "https://github.com/ziglang/zig/releases/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
+          do
+            echo "trying $URL"
+            if curl -fsSL --retry 2 --connect-timeout 20 --max-time 180 \
+                 -o zig.tar.xz "$URL"; then
+              echo "  downloaded"
+              break
+            fi
+          done
+          [ -f zig.tar.xz ] || { echo "FATAL: zig download failed"; exit 1; }
           sudo tar xJf zig.tar.xz -C /opt
           sudo ln -sf /opt/zig-linux-x86_64-${ZIG_VER}/zig /usr/local/bin/zig
           zig version
 
-      - name: Create zig cc wrapper
+      # -----------------------------------------------------------------
+      # 链接器 wrapper: 过滤 zig 不支持的参数
+      # -----------------------------------------------------------------
+      - name: Install linker wrapper
         run: |
           set -e
-          sudo tee /usr/local/bin/aarch64-musl-zigcc > /dev/null <<'WRAP'
-          #!/bin/sh
-          exec zig cc -target aarch64-linux-musl "$@"
+          sudo tee /usr/local/bin/aarch64-musl-cc > /dev/null <<'WRAP'
+          #!/bin/bash
+          # 过滤掉 zig lld 不支持的参数，其余原样转发
+          ARGS=()
+          for a in "$@"; do
+            case "$a" in
+              -Wl,--fix-cortex-a53-843419) ;;      # drop
+              *) ARGS+=("$a") ;;
+            esac
+          done
+          exec /usr/local/bin/zig cc -target aarch64-linux-musl "${ARGS[@]}"
           WRAP
-          sudo chmod +x /usr/local/bin/aarch64-musl-zigcc
+          sudo chmod +x /usr/local/bin/aarch64-musl-cc
 
-          sudo tee /usr/local/bin/aarch64-musl-zigcxx > /dev/null <<'WRAP'
-          #!/bin/sh
-          exec zig c++ -target aarch64-linux-musl "$@"
-          WRAP
-          sudo chmod +x /usr/local/bin/aarch64-musl-zigcxx
+          echo "=== smoke test ==="
+          printf 'int main(void){return 0;}\n' > /tmp/t.c
+          aarch64-musl-cc /tmp/t.c -o /tmp/t.out
+          file /tmp/t.out
+          /tmp/t.out || echo "  (交叉编译的二进制无法在 x86 上运行，正常)"
 
-          echo "=== test wrapper ==="
-          aarch64-musl-zigcc --version || {
-            echo "FATAL: wrapper broken"
-            exit 1
-          }
-
-      - name: Verify toolchain
-        run: |
-          echo "=== zig ==="
-          zig version
-          echo "=== wrapper ==="
-          aarch64-musl-zigcc --version
-          echo "=== rust ==="
-          rustc --version
-          cargo --version
-
-      # -----------------------------------------------------------------
-      # 补丁校验
-      # -----------------------------------------------------------------
       - name: Verify patch present
         run: |
           set -e
           CTC=airoha-pon-daemons/src/src/oam/ctc.rs
           CFG=airoha-pon-daemons/src/src/oam/config.rs
+          grep -q "54-byte ONU identity block" "$CTC" \
+            || { echo "FAIL: c7/0001 patch MISSING"; exit 1; }
+          echo "OK: c7/0001 patch found"
+          grep -q "region_code" "$CFG" \
+            || { echo "FAIL: region_code MISSING"; exit 1; }
+          echo "OK: region_code found"
 
-          echo "=== ctc.rs ==="
-          if grep -q "54-byte ONU identity block" "$CTC"; then
-            echo "OK: c7/0001 patch found"
-          else
-            echo "FAIL: c7/0001 patch MISSING"
-            exit 1
-          fi
-
-          echo "=== config.rs ==="
-          if grep -q "region_code" "$CFG"; then
-            echo "OK: region_code found"
-          else
-            echo "FAIL: region_code MISSING"
-            exit 1
-          fi
-
-      # -----------------------------------------------------------------
-      # 构建
       # -----------------------------------------------------------------
       - name: Build release binary
         working-directory: airoha-pon-daemons/src
         env:
-          CC_aarch64_unknown_linux_musl: aarch64-musl-zigcc
-          CXX_aarch64_unknown_linux_musl: aarch64-musl-zigcxx
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-musl-zigcc
+          CC_aarch64_unknown_linux_musl: aarch64-musl-cc
+          CXX_aarch64_unknown_linux_musl: aarch64-musl-cc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-musl-cc
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -e
@@ -138,7 +116,7 @@ jobs:
           ls -la "$BIN"
           file "$BIN"
           sha256sum "$BIN"
-          echo "=== ELF header ==="
+          echo "=== ELF header (expect 7f 45 4c 46, e_machine=b7 aarch64) ==="
           od -An -tx1 -N20 "$BIN"
 
       - name: Upload artifact
