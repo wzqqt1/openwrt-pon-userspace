@@ -3,16 +3,17 @@ name: Build airoha-pond (aarch64 musl)
 # =====================================================================
 #  交叉编译 airoha-pond -> HG5382A (AN7581, aarch64, musl)
 #
-#  关键结论:
-#    airoha-pon-daemons 是纯 Rust 项目（依赖 aes / cmac，无 C 代码），
-#    不需要任何 C 交叉编译器。
-#    Rust 对 aarch64-unknown-linux-musl 目标自带完整自包含链接支持：
-#      - rust-lld 链接器
-#      - crt1.o / crti.o / crtn.o 等（在 lib/rustlib/.../self-contained/）
-#    所以只要 rustup 装好目标，直接 cargo build 即可。
+#  问题链:
+#    1. musl.cc 在 runner 上连不上        -> 改用 Zig
+#    2. zig cc 注入自己的 crt             -> duplicate symbol: _start
+#    3. 不指定 linker 时 rustc 回落到 cc  -> GNU ld 不认
+#                                            --fix-cortex-a53-843419
 #
-#  之前用 zig cc 当链接器导致 duplicate symbol: _start，
-#  因为 zig cc 会注入自己的 crt，与 rustc 传入的 Rust 自带 crt 冲突。
+#  正解: 显式指定 rustc 自带的 rust-lld 作为链接器。
+#        rust-lld 是 lld，原生支持 --fix-cortex-a53-843419，
+#        且不会像 zig cc 那样注入额外的 crt。
+#        musl 的 crt / libc 由 Rust 工具链 self-contained 提供，
+#        无需任何 C 交叉编译器（本项目无 C 依赖）。
 # =====================================================================
 
 on:
@@ -44,16 +45,29 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Verify toolchain self-contained support
+      # -----------------------------------------------------------------
+      - name: Locate rust-lld and expose it on PATH
         run: |
-          echo "=== rustc ==="
-          rustc --version --verbose
+          set -e
+          SYSROOT=$(rustc --print sysroot)
+          echo "sysroot: $SYSROOT"
 
-          echo "=== target installed? ==="
-          rustup target list --installed
+          RUST_LLD=$(find "$SYSROOT" -type f -name 'rust-lld' 2>/dev/null | head -1)
+          if [ -z "$RUST_LLD" ]; then
+            echo "FATAL: rust-lld not found under $SYSROOT"
+            find "$SYSROOT" -name '*lld*' -maxdepth 6 2>/dev/null | head
+            exit 1
+          fi
+          echo "rust-lld: $RUST_LLD"
+
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$RUST_LLD" "$HOME/.local/bin/rust-lld"
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+          chmod +x "$RUST_LLD" 2>/dev/null || true
+          "$RUST_LLD" --version || true
 
           echo "=== self-contained crt present? ==="
-          SYSROOT=$(rustc --print sysroot)
           ls -la "$SYSROOT/lib/rustlib/aarch64-unknown-linux-musl/lib/self-contained/" | head -20
 
       - name: Verify patch present
@@ -71,22 +85,15 @@ jobs:
           echo "OK: region_code found"
 
       # -----------------------------------------------------------------
-      # 直接构建：不指定任何 linker / CC 环境变量
+      # 用 rust-lld 链接
+      #   linker-flavor=gnu-lld 告诉 rustc 按 lld(gnu) 风格传参
       # -----------------------------------------------------------------
-      - name: Build release binary
-        working-directory: airoha-pon-daemons/src
-        run: |
-          set -e
-          env | grep -E "^(CC|CXX|CARGO_TARGET|RUSTFLAGS)" || echo "(no linker overrides - good)"
-          cargo build --release --target aarch64-unknown-linux-musl --bin airoha-pond
-
-      # 兜底：如果上面失败，显式用 rust-lld + self-contained
-      - name: Build fallback (explicit rust-lld)
-        if: failure()
+      - name: Build with rust-lld
         working-directory: airoha-pon-daemons/src
         env:
-          RUSTFLAGS: "-C linker=rust-lld -C link-self-contained=yes"
+          RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=gnu-lld -C link-self-contained=yes -C target-feature=+crt-static"
         run: |
+          set -e
           cargo build --release --target aarch64-unknown-linux-musl --bin airoha-pond
 
       - name: Inspect binary
@@ -98,7 +105,7 @@ jobs:
           sha256sum "$BIN"
           echo "=== ELF header ==="
           od -An -tx1 -N20 "$BIN"
-          echo "=== expect: 7f 45 4c 46 (ELF), machine b7 00 (aarch64) ==="
+          echo "=== expect 7f 45 4c 46 / machine b7 00 (aarch64) ==="
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
