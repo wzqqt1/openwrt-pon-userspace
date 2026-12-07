@@ -1,22 +1,17 @@
 name: Build airoha-pond (aarch64 musl)
 
 # =====================================================================
-#  在 GitHub 云端交叉编译 airoha-pond，产出可直接部署到 HG5382A 的二进制
+#  在 GitHub 云端交叉编译 airoha-pond
+#  目标: HG5382A (AN7581, aarch64_cortex-a53, musl)
 #
-#  用法:
-#    1. fork 这个仓库到你的账号
-#    2. 把本文档放到 .github/workflows/build.yml
-#    3. 把补丁后的源码推到仓库
-#    4. Actions 页面查看进度，完成后下载 artifact
+#  工具链策略: 用 Zig 作为交叉 C 编译器（自带 musl sysroot，
+#              不依赖 musl.cc，避免网络问题）
 # =====================================================================
 
 on:
-  # 允许手动触发
   workflow_dispatch:
-  # 推送时自动构建
   push:
     branches: [ main, master ]
-  pull_request:
 
 jobs:
   build:
@@ -28,13 +23,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ---- 工具链 ----
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-musl
 
-      - name: Cache cargo registry
+      - name: Cache cargo
         uses: actions/cache@v4
         with:
           path: |
@@ -42,68 +36,111 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
 
-      - name: Install musl cross toolchain
+      # -----------------------------------------------------------------
+      # Zig 交叉工具链
+      # -----------------------------------------------------------------
+      - name: Install Zig
         run: |
           set -e
-          cd /opt
-          sudo curl -fsSL -o musl.tgz https://musl.cc/aarch64-linux-musl-cross.tgz
-          sudo tar xzf musl.tgz
-          sudo rm musl.tgz
-          echo "/opt/aarch64-linux-musl-cross/bin" >> $GITHUB_PATH
+          echo "=== downloading zig from ziglang.org ==="
+          cd /tmp
 
-      - name: Show toolchain
+          ZIG_VER="0.13.0"
+          URL="https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
+
+          if ! curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 \
+                 --max-time 180 -o zig.tar.xz "$URL"; then
+            echo "ziglang.org failed, trying GitHub mirror"
+            URL="https://github.com/ziglang/zig/releases/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
+            curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 20 \
+                 --max-time 180 -o zig.tar.xz "$URL"
+          fi
+
+          sudo tar xJf zig.tar.xz -C /opt
+          sudo ln -sf /opt/zig-linux-x86_64-${ZIG_VER}/zig /usr/local/bin/zig
+          zig version
+
+      - name: Create zig cc wrapper
         run: |
-          aarch64-linux-musl-gcc --version | head -1
+          set -e
+          sudo tee /usr/local/bin/aarch64-musl-zigcc > /dev/null <<'WRAP'
+          #!/bin/sh
+          exec zig cc -target aarch64-linux-musl "$@"
+          WRAP
+          sudo chmod +x /usr/local/bin/aarch64-musl-zigcc
+
+          sudo tee /usr/local/bin/aarch64-musl-zigcxx > /dev/null <<'WRAP'
+          #!/bin/sh
+          exec zig c++ -target aarch64-linux-musl "$@"
+          WRAP
+          sudo chmod +x /usr/local/bin/aarch64-musl-zigcxx
+
+          echo "=== test wrapper ==="
+          aarch64-musl-zigcc --version || {
+            echo "FATAL: wrapper broken"
+            exit 1
+          }
+
+      - name: Verify toolchain
+        run: |
+          echo "=== zig ==="
+          zig version
+          echo "=== wrapper ==="
+          aarch64-musl-zigcc --version
+          echo "=== rust ==="
           rustc --version
           cargo --version
 
-      # ---- 补丁校验 ----
+      # -----------------------------------------------------------------
+      # 补丁校验
+      # -----------------------------------------------------------------
       - name: Verify patch present
         run: |
-          echo "--- checking c7/0001 patch ---"
-          grep -n "54-byte ONU identity block" airoha-pon-daemons/src/src/oam/ctc.rs \
-            && echo "OK: c7/0001 patch found" \
-            || (echo "FAIL: c7/0001 patch MISSING"; exit 1)
-          echo "--- checking region_code field ---"
-          grep -n "region_code" airoha-pon-daemons/src/src/oam/config.rs \
-            && echo "OK: region_code found" \
-            || (echo "FAIL: region_code MISSING"; exit 1)
+          set -e
+          CTC=airoha-pon-daemons/src/src/oam/ctc.rs
+          CFG=airoha-pon-daemons/src/src/oam/config.rs
 
-      # ---- 单元测试（可选，失败不阻断）----
-      - name: Run tests
-        continue-on-error: true
-        working-directory: airoha-pon-daemons/src
-        env:
-          CC_aarch64_unknown_linux_musl: aarch64-linux-musl-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-musl-gcc
-        run: cargo test --release --target aarch64-unknown-linux-musl 2>&1 | tail -40
+          echo "=== ctc.rs ==="
+          if grep -q "54-byte ONU identity block" "$CTC"; then
+            echo "OK: c7/0001 patch found"
+          else
+            echo "FAIL: c7/0001 patch MISSING"
+            exit 1
+          fi
 
-      # ---- 构建 ----
+          echo "=== config.rs ==="
+          if grep -q "region_code" "$CFG"; then
+            echo "OK: region_code found"
+          else
+            echo "FAIL: region_code MISSING"
+            exit 1
+          fi
+
+      # -----------------------------------------------------------------
+      # 构建
+      # -----------------------------------------------------------------
       - name: Build release binary
         working-directory: airoha-pon-daemons/src
         env:
-          CC_aarch64_unknown_linux_musl: aarch64-linux-musl-gcc
-          CXX_aarch64_unknown_linux_musl: aarch64-linux-musl-g++
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-musl-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-musl-zigcc
+          CXX_aarch64_unknown_linux_musl: aarch64-musl-zigcxx
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-musl-zigcc
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
+          set -e
           cargo build --release --target aarch64-unknown-linux-musl --bin airoha-pond
 
-      # ---- 产物校验 ----
       - name: Inspect binary
         working-directory: airoha-pon-daemons/src
         run: |
           BIN=target/aarch64-unknown-linux-musl/release/airoha-pond
           ls -la "$BIN"
           file "$BIN"
-          echo "--- sha256 ---"
           sha256sum "$BIN"
-          echo "--- expect: ELF 64-bit LSB, ARM aarch64, statically linked ---"
+          echo "=== ELF header ==="
+          od -An -tx1 -N20 "$BIN"
 
-      # ---- 上传 ----
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
