@@ -19,6 +19,7 @@ pub struct OamConfig {
     pub loid: Vec<u8>,
     pub loid_password: Vec<u8>,
     pub ge_ports: u8,
+    pub region_code: Vec<u8>,
     pub active_serial_number: Option<[u8; 8]>,
 }
 
@@ -38,6 +39,10 @@ impl Default for OamConfig {
             loid: Vec::new(),
             loid_password: Vec::new(),
             ge_ports: 1,
+            // CTC EPON region/office code embedded in the c7/0001 identity block.
+            // Format observed on stock ONTs: 4 hex digits, "_", 4 chars, "_", 4 digits.
+            // Override via `option region_code '<value>'` in /etc/config/pon.
+            region_code: b"6838_oren_0001".to_vec(),
             active_serial_number: None,
         }
     }
@@ -70,6 +75,7 @@ impl OamConfig {
             ("firmware_version", &mut config.firmware_version),
             ("loid", &mut config.loid),
             ("loid_password", &mut config.loid_password),
+            ("region_code", &mut config.region_code),
         ] {
             if let Some(value) = section.option(name).filter(|value| !value.is_empty()) {
                 *destination = value.as_bytes().to_vec();
@@ -261,5 +267,19 @@ mod tests {
             config.onu_serial([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
             *b"OWRT\x22\x33\x44\x55"
         );
+    }
+
+    #[test]
+    fn region_code_is_configurable() {
+        let config = PonConfig::parse(
+            "config oam 'line0_oam'\n\
+             \toption line 'line0'\n\
+             \toption region_code '6838_oren_0001'\n",
+        )
+        .unwrap();
+        let oam = OamConfig::from_section(config.linked_section("oam", "line0").unwrap()).unwrap();
+
+        assert_eq!(oam.region_code, b"6838_oren_0001");
+        assert_eq!(fixed_width(&oam.region_code, 14).len(), 14);
     }
 }
