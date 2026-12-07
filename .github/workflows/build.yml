@@ -3,9 +3,16 @@ name: Build airoha-pond (aarch64 musl)
 # =====================================================================
 #  交叉编译 airoha-pond -> HG5382A (AN7581, aarch64, musl)
 #
-#  工具链: Zig cc (自带 musl sysroot, 无需 musl.cc)
-#  已知问题: rustc 给 aarch64 目标会自动加 -Wl,--fix-cortex-a53-843419,
-#            而 zig 的 lld 不认这个参数 -> 用 wrapper 过滤掉
+#  关键结论:
+#    airoha-pon-daemons 是纯 Rust 项目（依赖 aes / cmac，无 C 代码），
+#    不需要任何 C 交叉编译器。
+#    Rust 对 aarch64-unknown-linux-musl 目标自带完整自包含链接支持：
+#      - rust-lld 链接器
+#      - crt1.o / crti.o / crtn.o 等（在 lib/rustlib/.../self-contained/）
+#    所以只要 rustup 装好目标，直接 cargo build 即可。
+#
+#  之前用 zig cc 当链接器导致 duplicate symbol: _start，
+#  因为 zig cc 会注入自己的 crt，与 rustc 传入的 Rust 自带 crt 冲突。
 # =====================================================================
 
 on:
@@ -17,7 +24,7 @@ jobs:
   build:
     name: Cross-compile aarch64-unknown-linux-musl
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
@@ -37,87 +44,61 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      # -----------------------------------------------------------------
-      - name: Install Zig
+      - name: Verify toolchain self-contained support
         run: |
-          set -e
-          cd /tmp
-          ZIG_VER="0.13.0"
-          for URL in \
-            "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" \
-            "https://github.com/ziglang/zig/releases/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
-          do
-            echo "trying $URL"
-            if curl -fsSL --retry 2 --connect-timeout 20 --max-time 180 \
-                 -o zig.tar.xz "$URL"; then
-              echo "  downloaded"
-              break
-            fi
-          done
-          [ -f zig.tar.xz ] || { echo "FATAL: zig download failed"; exit 1; }
-          sudo tar xJf zig.tar.xz -C /opt
-          sudo ln -sf /opt/zig-linux-x86_64-${ZIG_VER}/zig /usr/local/bin/zig
-          zig version
+          echo "=== rustc ==="
+          rustc --version --verbose
 
-      # -----------------------------------------------------------------
-      # 链接器 wrapper: 过滤 zig 不支持的参数
-      # -----------------------------------------------------------------
-      - name: Install linker wrapper
-        run: |
-          set -e
-          sudo tee /usr/local/bin/aarch64-musl-cc > /dev/null <<'WRAP'
-          #!/bin/bash
-          # 过滤掉 zig lld 不支持的参数，其余原样转发
-          ARGS=()
-          for a in "$@"; do
-            case "$a" in
-              -Wl,--fix-cortex-a53-843419) ;;      # drop
-              *) ARGS+=("$a") ;;
-            esac
-          done
-          exec /usr/local/bin/zig cc -target aarch64-linux-musl "${ARGS[@]}"
-          WRAP
-          sudo chmod +x /usr/local/bin/aarch64-musl-cc
+          echo "=== target installed? ==="
+          rustup target list --installed
 
-          echo "=== smoke test ==="
-          printf 'int main(void){return 0;}\n' > /tmp/t.c
-          aarch64-musl-cc /tmp/t.c -o /tmp/t.out
-          file /tmp/t.out
-          /tmp/t.out || echo "  (交叉编译的二进制无法在 x86 上运行，正常)"
+          echo "=== self-contained crt present? ==="
+          SYSROOT=$(rustc --print sysroot)
+          ls -la "$SYSROOT/lib/rustlib/aarch64-unknown-linux-musl/lib/self-contained/" | head -20
 
       - name: Verify patch present
         run: |
           set -e
           CTC=airoha-pon-daemons/src/src/oam/ctc.rs
           CFG=airoha-pon-daemons/src/src/oam/config.rs
+
           grep -q "54-byte ONU identity block" "$CTC" \
             || { echo "FAIL: c7/0001 patch MISSING"; exit 1; }
           echo "OK: c7/0001 patch found"
+
           grep -q "region_code" "$CFG" \
             || { echo "FAIL: region_code MISSING"; exit 1; }
           echo "OK: region_code found"
 
       # -----------------------------------------------------------------
+      # 直接构建：不指定任何 linker / CC 环境变量
+      # -----------------------------------------------------------------
       - name: Build release binary
         working-directory: airoha-pon-daemons/src
-        env:
-          CC_aarch64_unknown_linux_musl: aarch64-musl-cc
-          CXX_aarch64_unknown_linux_musl: aarch64-musl-cc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-musl-cc
-          RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           set -e
+          env | grep -E "^(CC|CXX|CARGO_TARGET|RUSTFLAGS)" || echo "(no linker overrides - good)"
+          cargo build --release --target aarch64-unknown-linux-musl --bin airoha-pond
+
+      # 兜底：如果上面失败，显式用 rust-lld + self-contained
+      - name: Build fallback (explicit rust-lld)
+        if: failure()
+        working-directory: airoha-pon-daemons/src
+        env:
+          RUSTFLAGS: "-C linker=rust-lld -C link-self-contained=yes"
+        run: |
           cargo build --release --target aarch64-unknown-linux-musl --bin airoha-pond
 
       - name: Inspect binary
         working-directory: airoha-pon-daemons/src
         run: |
           BIN=target/aarch64-unknown-linux-musl/release/airoha-pond
-          ls -la "$BIN"
+          ls -la "$BIN" || { echo "binary missing"; exit 1; }
           file "$BIN"
           sha256sum "$BIN"
-          echo "=== ELF header (expect 7f 45 4c 46, e_machine=b7 aarch64) ==="
+          echo "=== ELF header ==="
           od -An -tx1 -N20 "$BIN"
+          echo "=== expect: 7f 45 4c 46 (ELF), machine b7 00 (aarch64) ==="
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
